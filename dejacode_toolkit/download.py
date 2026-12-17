@@ -6,6 +6,7 @@
 # See https://aboutcode.org for more information about AboutCode FOSS projects.
 #
 
+import hashlib
 from contextlib import suppress
 from pathlib import Path
 from urllib.parse import unquote
@@ -17,11 +18,6 @@ from django.utils.http import parse_header_parameters
 import requests
 from packageurl import PackageURL
 from packageurl.contrib import purl2url
-
-from dejacode_toolkit.utils import md5
-from dejacode_toolkit.utils import sha1
-from dejacode_toolkit.utils import sha256
-from dejacode_toolkit.utils import sha512
 
 CONTENT_MAX_LENGTH = 536870912  # 512 MB
 DEFAULT_TIMEOUT = 5
@@ -42,46 +38,65 @@ def collect_package_data(url):
     except (TimeoutError, requests.RequestException) as e:
         raise DataCollectionException(e)
 
-    if response.status_code != 200:
-        raise DataCollectionException(f"Could not download content: {url}")
-
-    content_type = response.headers.get("content-type", "").lower()
-    if "html" in content_type:
-        raise DataCollectionException("Content not downloadable.")
-
-    # Since we use stream=True, exceptions may occur on accessing response.content
-    # for the first time.
     try:
-        size = int(len(response.content))
-    except requests.RequestException as e:
-        raise DataCollectionException(e)
+        if response.status_code != 200:
+            raise DataCollectionException(f"Could not download content: {url}")
 
-    # We cannot rely on the 'content-length' header as it is not always available.
-    if size > CONTENT_MAX_LENGTH:
-        raise DataCollectionException(
-            f"Downloaded content too large (Max: {filesizeformat(CONTENT_MAX_LENGTH)})."
-        )
+        content_type = response.headers.get("content-type", "").lower()
+        if "html" in content_type:
+            raise DataCollectionException("Content not downloadable.")
 
-    content_disposition = response.headers.get("content-disposition", "")
-    _, params = parse_header_parameters(content_disposition)
+        # Calculate size and hashes incrementally to avoid loading the
+        # entire response into memory.
+        size = 0
+        hashers = {
+            "md5": hashlib.md5(usedforsecurity=False),
+            "sha1": hashlib.sha1(usedforsecurity=False),
+            "sha256": hashlib.sha256(),
+            "sha512": hashlib.sha512(),
+        }
 
-    filename = params.get("filename")
-    if not filename:
-        # Using ``response.url`` in place of provided ``url`` arg since the former
-        # will be more accurate in case of HTTP redirect.
-        filename = unquote(Path(urlparse(response.url).path).name)
+        try:
+            for chunk in response.iter_content(chunk_size=8192):
+                if not chunk:
+                    continue
 
-    package_data = {
-        "download_url": url,
-        "filename": filename,
-        "size": size,
-        "md5": md5(response.content),
-        "sha1": sha1(response.content),
-        "sha256": sha256(response.content),
-        "sha512": sha512(response.content),
-    }
+                size += len(chunk)
 
-    return package_data
+                # Stop downloading as soon as the size limit is exceeded.
+                if size > CONTENT_MAX_LENGTH:
+                    raise DataCollectionException(
+                        f"Downloaded content too large (Max: {filesizeformat(CONTENT_MAX_LENGTH)})."
+                    )
+
+                for hasher in hashers.values():
+                    hasher.update(chunk)
+
+        except requests.RequestException as e:
+            raise DataCollectionException(e)
+
+        content_disposition = response.headers.get("content-disposition", "")
+        _, params = parse_header_parameters(content_disposition)
+
+        filename = params.get("filename")
+        if not filename:
+            # Use response.url because it is more accurate after redirects.
+            filename = unquote(Path(urlparse(response.url).path).name)
+
+        package_data = {
+            "download_url": url,
+            "filename": filename,
+            "size": size,
+            "md5": hashers["md5"].hexdigest(),
+            "sha1": hashers["sha1"].hexdigest(),
+            "sha256": hashers["sha256"].hexdigest(),
+            "sha512": hashers["sha512"].hexdigest(),
+        }
+
+        return package_data
+
+    finally:
+        response.close()
 
 
 class PyPIFetcher:

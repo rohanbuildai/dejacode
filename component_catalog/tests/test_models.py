@@ -2442,14 +2442,16 @@ class ComponentCatalogModelsTestCase(TestCase):
 
         expected_message = "Downloaded content too large (Max: 0\xa0bytes)."
         mock_get.return_value = mock.Mock(
-            content=b"\x00", headers={"content-length": 300000000}, status_code=200
+            iter_content=mock.Mock(return_value=[b"\x00"]),
+            headers={"content-length": 300000000},
+            status_code=200,
         )
         with self.assertRaisesMessage(DataCollectionException, expected_message):
             collect_package_data(download_url)
 
         download.CONTENT_MAX_LENGTH = default_max_length
         mock_get.return_value = mock.Mock(
-            content=b"\x00",
+            iter_content=mock.Mock(return_value=[b"\x00"]),
             headers={"content-length": 1},
             status_code=200,
             url=download_url,
@@ -2473,9 +2475,7 @@ class ComponentCatalogModelsTestCase(TestCase):
             "(host='mirror.centos.org', port=80): Read timed out."
         )
         response = mock.MagicMock(headers={}, status_code=200)
-        type(response).content = mock.PropertyMock(
-            side_effect=requests.ConnectionError(expected_message)
-        )
+        response.iter_content.side_effect = requests.ConnectionError(expected_message)
         mock_get.return_value = response
         with self.assertRaisesMessage(DataCollectionException, expected_message):
             collect_package_data(download_url)
@@ -2484,7 +2484,12 @@ class ComponentCatalogModelsTestCase(TestCase):
             "content-length": 1,
             "content-disposition": 'attachment; filename="another_name.zip"',
         }
-        mock_get.return_value = mock.Mock(content=b"\x00", headers=headers, status_code=200)
+        mock_get.return_value = mock.Mock(
+            iter_content=mock.Mock(return_value=[b"\x00"]),
+            headers=headers,
+            status_code=200,
+            url=download_url,
+        )
         expected_data = {
             "download_url": download_url,
             "filename": "another_name.zip",
@@ -2500,9 +2505,35 @@ class ComponentCatalogModelsTestCase(TestCase):
         self.assertEqual(expected_data, collect_package_data(download_url))
 
     @mock.patch("requests.get")
+    def test_collect_package_data_stops_when_size_exceeded(self, mock_get):
+        download_url = "http://domain.com/large.zip"
+
+        response = mock.MagicMock(
+            status_code=200,
+            headers={},
+            url=download_url,
+        )
+
+        chunks = iter(
+            [
+                b"x" * download.CONTENT_MAX_LENGTH,
+                b"x",
+                b"should_not_be_read",
+            ]
+        )
+
+        response.iter_content.return_value = chunks
+        mock_get.return_value = response
+
+        with self.assertRaises(DataCollectionException):
+            collect_package_data(download_url)
+
+        response.close.assert_called_once()
+
+    @mock.patch("requests.get")
     def test_collect_package_data_user_agent(self, mock_get):
         mock_get.return_value = mock.Mock(
-            content=b"\x00",
+            iter_content=mock.Mock(return_value=[b"\x00"]),
             headers={"content-length": 1},
             status_code=200,
             url="http://domain.com/a.zip",
